@@ -1,2 +1,3 @@
 ﻿.hg
-grouptyping.dll
+*.dll
+*.so

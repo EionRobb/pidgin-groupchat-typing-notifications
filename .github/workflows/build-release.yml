@@ -1,0 +1,189 @@
+name: Build and release
+
+on:
+  pull_request:
+  push:
+    branches: [master, main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EionRobb/libpurple-build-actions/setup-linux@c512ec8f4e1cc70bb9cd39d8b2f52fa9fc676dca
+      - name: Install Pidgin GTK2 development files
+        run: |
+          sudo apt-get install -y --no-install-recommends libgtk2.0-dev
+          tmp="$(mktemp -d)"
+          (
+            cd "$tmp"
+            apt download pidgin-dev
+            for deb in ./*.deb; do
+              dpkg-deb -x "$deb" "$LIBPURPLE_SDK_ROOT"
+            done
+          )
+          rm -rf "$tmp"
+          while IFS= read -r -d '' pc; do
+            sed -i "s|^prefix=/usr$|prefix=${LIBPURPLE_SDK_ROOT}/usr|" "$pc"
+          done < <(find "$LIBPURPLE_SDK_ROOT/usr" -name 'pidgin*.pc' -print0)
+          export PKG_CONFIG_PATH="${LIBPURPLE_SDK_ROOT}/usr/share/pkgconfig:${PKG_CONFIG_PATH}"
+          echo "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          pkg-config --exists pidgin
+          echo "Pidgin development metadata: $(pkg-config --modversion pidgin)"
+      - name: Build
+        run: |
+          make grouptyping.so
+          file grouptyping.so
+      - if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: grouptyping.so
+          if-no-files-found: error
+
+  linux-arm64:
+    name: Linux (ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EionRobb/libpurple-build-actions/setup-linux@c512ec8f4e1cc70bb9cd39d8b2f52fa9fc676dca
+      - name: Install Pidgin GTK2 development files
+        run: |
+          sudo apt-get install -y --no-install-recommends libgtk2.0-dev
+          tmp="$(mktemp -d)"
+          (
+            cd "$tmp"
+            apt download pidgin-dev
+            for deb in ./*.deb; do
+              dpkg-deb -x "$deb" "$LIBPURPLE_SDK_ROOT"
+            done
+          )
+          rm -rf "$tmp"
+          while IFS= read -r -d '' pc; do
+            sed -i "s|^prefix=/usr$|prefix=${LIBPURPLE_SDK_ROOT}/usr|" "$pc"
+          done < <(find "$LIBPURPLE_SDK_ROOT/usr" -name 'pidgin*.pc' -print0)
+          export PKG_CONFIG_PATH="${LIBPURPLE_SDK_ROOT}/usr/share/pkgconfig:${PKG_CONFIG_PATH}"
+          echo "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          pkg-config --exists pidgin
+          echo "Pidgin development metadata: $(pkg-config --modversion pidgin)"
+      - name: Build
+        run: |
+          make grouptyping.so
+          file grouptyping.so
+          mv grouptyping.so grouptyping_arm64.so
+      - if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64
+          path: grouptyping_arm64.so
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x86)
+    runs-on: ubuntu-24.04
+    env:
+      PIDGIN_VERSION: '2.14.1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EionRobb/libpurple-build-actions/setup-win32@c512ec8f4e1cc70bb9cd39d8b2f52fa9fc676dca
+        with:
+          pidgin-version: ${{ env.PIDGIN_VERSION }}
+      - name: Install Pidgin GTK2 Win32 UI dependencies
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          if [ ! -f pidgin/pidgin/pidgin.dll ]; then
+            curl -fL --retry 3 --http1.1 "https://sourceforge.net/projects/pidgin/files/Pidgin/${PIDGIN_VERSION}/pidgin-${PIDGIN_VERSION}-win32-bin.zip/download" -o "$tmp/win32-bin.zip"
+            unzip -q "$tmp/win32-bin.zip" -d "$tmp/win32-bin"
+            pidgin_dll="$(find "$tmp/win32-bin" -name pidgin.dll -type f -print -quit)"
+            test -n "$pidgin_dll"
+            cp "$pidgin_dll" pidgin/pidgin/
+          fi
+
+          if [ ! -d win32-dev/gtk_2_0-2.14/include ]; then
+            mkdir -p win32-dev/gtk_2_0-2.14
+            curl -fL --retry 3 https://download.gnome.org/binaries/win32/gtk+/2.14/gtk+-bundle_2.14.7-20090119_win32.zip -o "$tmp/gtk2-bundle.zip"
+            unzip -q "$tmp/gtk2-bundle.zip" -d win32-dev/gtk_2_0-2.14
+          fi
+
+          test -f pidgin/pidgin/pidgin.dll
+          test -d win32-dev/gtk_2_0-2.14/include
+      - name: Build
+        run: |
+          make grouptyping.dll
+          file grouptyping.dll
+          i686-w64-mingw32-objdump -p grouptyping.dll | grep -i 'DLL Name:'
+      - if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86
+          path: grouptyping.dll
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: >-
+      github.event_name == 'push' &&
+      !env.ACT &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       github.ref == 'refs/heads/master' ||
+       github.ref == 'refs/heads/main')
+    needs: [linux, linux-arm64, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Prepare release metadata and checksums
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            name="${GITHUB_REF_NAME}"
+            generate_notes="true"
+          else
+            date="$(git show -s --format=%cs HEAD)"
+            tag="daily-${date}"
+            name="Daily ${date}"
+            generate_notes="false"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "generate_notes=${generate_notes}" >> "$GITHUB_OUTPUT"
+
+          cd release
+          sha256sum grouptyping.dll grouptyping.so grouptyping_arm64.so > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: |
+            release/grouptyping.dll
+            release/grouptyping.so
+            release/grouptyping_arm64.so
+      - name: Publish GitHub Release
+        uses: ncipollo/release-action@v1
+        with:
+          artifacts: "release/grouptyping.dll,release/grouptyping.so,release/grouptyping_arm64.so,release/SHA256SUMS"
+          tag: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
+          commit: ${{ github.sha }}
+          generateReleaseNotes: ${{ steps.meta.outputs.generate_notes == 'true' }}
+          allowUpdates: true
+          makeLatest: true
