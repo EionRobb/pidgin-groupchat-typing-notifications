@@ -10,6 +10,16 @@
 #endif
 
 #define SEND_TYPED_TIMEOUT_SECONDS 5
+#define DEFAULT_TYPING_TIMEOUT_SECONDS 30
+
+typedef struct {
+	PurpleConversation *conv;
+	gchar *name;
+	gchar *key;
+	guint timer;
+} GroupTypingTimer;
+
+static GHashTable *typing_timers = NULL;
 
 static void
 update_typing_message(PidginConversation *gtkconv, const char *message)
@@ -48,75 +58,245 @@ update_typing_message(PidginConversation *gtkconv, const char *message)
 	}
 }
 
-static void 
-grouptyping_chat_buddy_flags_cb(PurpleConversation *conv, const char *name, PurpleConvChatBuddyFlags oldflags, PurpleConvChatBuddyFlags newflags)
+static void
+grouptyping_timer_free(gpointer data)
+{
+	GroupTypingTimer *gt = data;
+	if (!gt)
+		return;
+	if (gt->timer != 0) {
+		purple_timeout_remove(gt->timer);
+		gt->timer = 0;
+	}
+	g_free(gt->name);
+	g_free(gt->key);
+	g_free(gt);
+}
+
+static gchar *
+grouptyping_make_timer_key(PurpleConversation *conv, const char *name)
+{
+	PurpleAccount *account = purple_conversation_get_account(conv);
+	const char *norm = (account && name) ? purple_normalize(account, name) : name;
+	return g_strdup_printf("%p:%s", (void *)conv, norm ? norm : "");
+}
+
+static void
+grouptyping_refresh_conversation(PurpleConversation *conv)
 {
 	PidginConversation *gtkconv;
+	PurpleConvChat *chat;
+	GList *chat_users;
 	GList *typing_users = NULL;
 	gint num_typing = 0;
 	gchar *message = NULL;
-	
-	g_return_if_fail(conv != NULL);
+
+	if (!conv || purple_conversation_get_type(conv) != PURPLE_CONV_TYPE_CHAT)
+		return;
 	gtkconv = PIDGIN_CONVERSATION(conv);
-	g_return_if_fail(gtkconv != NULL);
-	
-	if (oldflags & PURPLE_CBFLAGS_TYPING || newflags & PURPLE_CBFLAGS_TYPING) {
-		PurpleConvChat *chat = PURPLE_CONV_CHAT(conv);
-		GList *chat_users = purple_conv_chat_get_users(chat);
-		
-		for (; chat_users; chat_users = chat_users->next) {
-			PurpleConvChatBuddy *cb = chat_users->data;
-			if (cb->flags & PURPLE_CBFLAGS_TYPING) {
-				typing_users = g_list_append(typing_users, cb);
-				num_typing++;
-			}
+	if (!gtkconv)
+		return;
+
+	chat = PURPLE_CONV_CHAT(conv);
+	if (!chat)
+		return;
+
+	for (chat_users = purple_conv_chat_get_users(chat); chat_users; chat_users = chat_users->next) {
+		PurpleConvChatBuddy *cb = chat_users->data;
+		if (cb->flags & PURPLE_CBFLAGS_TYPING) {
+			typing_users = g_list_append(typing_users, cb);
+			num_typing++;
 		}
-		
-		if (num_typing == 0) {
-			//nothing
-		} else if (num_typing == 1) {
-			PurpleConvChatBuddy *cb = typing_users->data;
-			message = g_strdup_printf(_("\n%s is typing..."), cb->alias ? cb->alias : cb->name);
-		} else {
-			GString *message_str = g_string_new("\n");
-			GList *typing_users_itr;
-			gint i;
-			
-			for (typing_users_itr = typing_users, i = 0; i < 3 && i < num_typing; typing_users_itr = typing_users_itr->next, i++) {
-				PurpleConvChatBuddy *cb = typing_users_itr->data;
-				
-				if (i > 0) {
-					if (i == num_typing - 1) {
-						g_string_append(message_str, " and ");
-					} else {
-						g_string_append(message_str, ", ");
-					}
-				}
-				g_string_append_printf(message_str, "%s", cb->alias ? cb->alias : cb->name);
-			}
-			
-			if (i >= 3) {
-				gint num_others = (num_typing - i);
-				g_string_append_printf(message_str, " and %d other%s", num_others, num_others > 1 ? "s" : "");
-			}
-			g_string_append(message_str, " are typing...");
-			
-			message = N_(g_string_free(message_str, FALSE));
-		}
-		
-		update_typing_message(gtkconv, message);
-		g_free(message);
 	}
-	
-	
-	
-	// TODO, just do diffs on the list of users
-	// if (oldflags & PURPLE_CBFLAGS_TYPING && newflags & ~PURPLE_CBFLAGS_TYPING) {
-		// gchar *message;
-		
-		// message = g_strdup_printf(_("\n%s is typing..."), purple_conversation_get_title(conv));
-		// update_typing_message(message);
-	// }
+
+	if (num_typing == 0) {
+		//nothing
+	} else if (num_typing == 1) {
+		PurpleConvChatBuddy *cb = typing_users->data;
+		message = g_strdup_printf(_("\n%s is typing..."), cb->alias ? cb->alias : cb->name);
+	} else {
+		GString *message_str = g_string_new("\n");
+		GList *typing_users_itr;
+		gint i;
+
+		for (typing_users_itr = typing_users, i = 0; i < 3 && i < num_typing; typing_users_itr = typing_users_itr->next, i++) {
+			PurpleConvChatBuddy *cb = typing_users_itr->data;
+
+			if (i > 0) {
+				if (i == num_typing - 1) {
+					g_string_append(message_str, " and ");
+				} else {
+					g_string_append(message_str, ", ");
+				}
+			}
+			g_string_append_printf(message_str, "%s", cb->alias ? cb->alias : cb->name);
+		}
+
+		// i ends up at 4
+		if (i >= 3) {
+			gint num_others = (num_typing - i);
+			g_string_append_printf(message_str, " and %d other%s", num_others, num_others > 1 ? "s" : "");
+		}
+		g_string_append(message_str, " are typing...");
+
+		message = N_(g_string_free(message_str, FALSE));
+	}
+
+	g_list_free(typing_users);
+	update_typing_message(gtkconv, message);
+	g_free(message);
+}
+
+static gboolean
+grouptyping_timeout_cb(gpointer data)
+{
+	GroupTypingTimer *gt = data;
+	PurpleConversation *conv = gt->conv;
+	gchar *name = g_strdup(gt->name);
+	gchar *key = gt->key;
+
+	gt->timer = 0;
+	gt->key = NULL;
+	if (typing_timers && key)
+		g_hash_table_remove(typing_timers, key);
+	g_free(key);
+
+	if (g_list_find(purple_get_chats(), conv) != NULL) {
+		PurpleConvChat *chat = PURPLE_CONV_CHAT(conv);
+		if (chat && purple_conv_chat_find_user(chat, name)) {
+			PurpleConvChatBuddyFlags cbflags = purple_conv_chat_user_get_flags(chat, name);
+			if (cbflags & PURPLE_CBFLAGS_TYPING) {
+				purple_conv_chat_user_set_flags(chat, name, cbflags & ~PURPLE_CBFLAGS_TYPING);
+			}
+		} else {
+			grouptyping_refresh_conversation(conv);
+		}
+	}
+
+	g_free(name);
+	return FALSE;
+}
+
+static void
+grouptyping_remove_timer(PurpleConversation *conv, const char *name)
+{
+	gchar *key;
+
+	if (!typing_timers || !conv || !name)
+		return;
+
+	key = grouptyping_make_timer_key(conv, name);
+	g_hash_table_remove(typing_timers, key);
+	g_free(key);
+}
+
+static void
+grouptyping_set_timer(PurpleConversation *conv, const char *name, guint timeout)
+{
+	gchar *key;
+	GroupTypingTimer *gt;
+
+	if (!typing_timers || !conv || !name || !*name)
+		return;
+
+	key = grouptyping_make_timer_key(conv, name);
+	g_hash_table_remove(typing_timers, key);
+
+	if (timeout > 0) {
+		gt = g_new0(GroupTypingTimer, 1);
+		gt->conv = conv;
+		gt->name = g_strdup(name);
+		gt->key = g_strdup(key);
+		gt->timer = purple_timeout_add_seconds(timeout, grouptyping_timeout_cb, gt);
+		g_hash_table_replace(typing_timers, key, gt);
+	} else {
+		g_free(key);
+	}
+}
+
+static void
+grouptyping_chat_buddy_flags_cb(PurpleConversation *conv, const char *name, PurpleConvChatBuddyFlags oldflags, PurpleConvChatBuddyFlags newflags)
+{
+	g_return_if_fail(conv != NULL);
+
+	if (oldflags & PURPLE_CBFLAGS_TYPING || newflags & PURPLE_CBFLAGS_TYPING) {
+		if (name && *name) {
+			if (newflags & PURPLE_CBFLAGS_TYPING) {
+				/* Safety timeout for prpls that set PURPLE_CBFLAGS_TYPING directly;
+				 * prpls emitting "chat-buddy-typing" override this with their exact timeout. */
+				grouptyping_set_timer(conv, name, DEFAULT_TYPING_TIMEOUT_SECONDS);
+			} else {
+				grouptyping_remove_timer(conv, name);
+			}
+		}
+		grouptyping_refresh_conversation(conv);
+	}
+}
+
+static void
+grouptyping_chat_buddy_typing_cb(PurpleConversation *conv, const char *name, guint timeout, PurpleTypingState state)
+{
+	PurpleConvChat *chat;
+	PurpleConvChatBuddyFlags cbflags;
+
+	g_return_if_fail(conv != NULL);
+	if (purple_conversation_get_type(conv) != PURPLE_CONV_TYPE_CHAT || !name || !*name)
+		return;
+
+	chat = PURPLE_CONV_CHAT(conv);
+	if (!chat || !purple_conv_chat_find_user(chat, name)) {
+		grouptyping_remove_timer(conv, name);
+		return;
+	}
+
+	cbflags = purple_conv_chat_user_get_flags(chat, name);
+	if (state == PURPLE_TYPING) {
+		purple_conv_chat_user_set_flags(chat, name, cbflags | PURPLE_CBFLAGS_TYPING);
+		grouptyping_set_timer(conv, name, timeout);
+	} else {
+		grouptyping_remove_timer(conv, name);
+		purple_conv_chat_user_set_flags(chat, name, cbflags & ~PURPLE_CBFLAGS_TYPING);
+	}
+}
+
+static void
+grouptyping_received_chat_msg_cb(PurpleAccount *account, char *sender, char *message, PurpleConversation *conv, PurpleMessageFlags flags)
+{
+	if (!conv || !sender || !*sender || (flags & PURPLE_MESSAGE_DELAYED))
+		return;
+	grouptyping_chat_buddy_typing_cb(conv, sender, 0, PURPLE_NOT_TYPING);
+}
+
+static void
+grouptyping_chat_buddy_left_cb(PurpleConversation *conv, const char *name, const char *reason)
+{
+	if (!conv)
+		return;
+	if (name && *name)
+		grouptyping_remove_timer(conv, name);
+	grouptyping_refresh_conversation(conv);
+}
+
+static gboolean
+grouptyping_remove_conv_timers_cb(gpointer key, gpointer value, gpointer user_data)
+{
+	GroupTypingTimer *gt = value;
+	return (gt && gt->conv == (PurpleConversation *)user_data);
+}
+
+static void
+grouptyping_deleting_conversation_cb(PurpleConversation *conv)
+{
+	PidginConversation *gtkconv;
+
+	if (typing_timers && conv) {
+		g_hash_table_foreach_remove(typing_timers, grouptyping_remove_conv_timers_cb, conv);
+	}
+	if (conv) {
+		gtkconv = PIDGIN_CONVERSATION(conv);
+		if (gtkconv)
+			update_typing_message(gtkconv, NULL);
+	}
 }
 
 
@@ -351,19 +531,13 @@ jabber_signal_message_received(PurpleConnection *pc, const char *type, const cha
 				
 					PurpleAccount *account = purple_connection_get_account(pc);
 					PurpleConversation *conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_CHAT, from_parts[0], account);
-					PurpleConvChat *chat = PURPLE_CONV_CHAT(conv);
+					PurpleConvChat *chat = conv ? PURPLE_CONV_CHAT(conv) : NULL;
 					
-					if (purple_conv_chat_find_user(chat, from_parts[1])) {
-						PurpleConvChatBuddyFlags cbflags;
-						
-						cbflags = purple_conv_chat_user_get_flags(chat, from_parts[1]);
-						
-						if (state == PURPLE_TYPING)
-							cbflags |= PURPLE_CBFLAGS_TYPING;
-						else
-							cbflags &= ~PURPLE_CBFLAGS_TYPING;
-						
-						purple_conv_chat_user_set_flags(chat, from_parts[1], cbflags);
+					if (chat && purple_conv_chat_find_user(chat, from_parts[1])) {
+						purple_signal_emit(purple_conversations_get_handle(), "chat-buddy-typing",
+							conv, from_parts[1],
+							(guint)(state == PURPLE_TYPING ? DEFAULT_TYPING_TIMEOUT_SECONDS : 0),
+							state);
 					}
 				
 				}
@@ -393,21 +567,40 @@ purple_marshal_UINT__POINTER_UINT(PurpleCallback cb, va_list args, void *data, v
 static gboolean
 plugin_load(PurplePlugin *plugin)
 {
-	purple_signal_connect(purple_conversations_get_handle(), "chat-buddy-flags", plugin, PURPLE_CALLBACK(grouptyping_chat_buddy_flags_cb), NULL);
-	
-	purple_signal_connect(pidgin_conversations_get_handle(), "conversation-displayed", plugin, PURPLE_CALLBACK(connect_typing_signals_to_chat), NULL);
-	
-	
+	PurplePlugin *jabber_prpl;
+
+	typing_timers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, grouptyping_timer_free);
+
 	purple_signal_register(purple_conversations_get_handle(), "chat-conversation-typing",
 						 purple_marshal_UINT__POINTER_UINT, 
 						 purple_value_new(PURPLE_TYPE_UINT), 2,
 						 purple_value_new(PURPLE_TYPE_SUBTYPE, PURPLE_SUBTYPE_CONVERSATION),
 						 purple_value_new(PURPLE_TYPE_UINT));
-	
+
+	purple_signal_register(purple_conversations_get_handle(), "chat-buddy-typing",
+						 purple_marshal_VOID__POINTER_POINTER_UINT_UINT,
+						 NULL, 4,
+						 purple_value_new(PURPLE_TYPE_SUBTYPE, PURPLE_SUBTYPE_CONVERSATION),
+						 purple_value_new(PURPLE_TYPE_STRING),
+						 purple_value_new(PURPLE_TYPE_UINT),
+						 purple_value_new(PURPLE_TYPE_UINT));
+
+	purple_signal_connect(purple_conversations_get_handle(), "chat-buddy-flags", plugin, PURPLE_CALLBACK(grouptyping_chat_buddy_flags_cb), NULL);
+	purple_signal_connect(purple_conversations_get_handle(), "chat-buddy-typing", plugin, PURPLE_CALLBACK(grouptyping_chat_buddy_typing_cb), NULL);
+	purple_signal_connect(purple_conversations_get_handle(), "received-chat-msg", plugin, PURPLE_CALLBACK(grouptyping_received_chat_msg_cb), NULL);
+	purple_signal_connect(purple_conversations_get_handle(), "chat-buddy-left", plugin, PURPLE_CALLBACK(grouptyping_chat_buddy_left_cb), NULL);
+	purple_signal_connect(purple_conversations_get_handle(), "chat-left", plugin, PURPLE_CALLBACK(grouptyping_deleting_conversation_cb), NULL);
+	purple_signal_connect(purple_conversations_get_handle(), "deleting-conversation", plugin, PURPLE_CALLBACK(grouptyping_deleting_conversation_cb), NULL);
+
+	purple_signal_connect(pidgin_conversations_get_handle(), "conversation-displayed", plugin, PURPLE_CALLBACK(connect_typing_signals_to_chat), NULL);
+
 	// Jabber prpl
 	jabber_chat_conversation_typing_signal = purple_signal_connect(purple_conversations_get_handle(), "chat-conversation-typing", plugin, PURPLE_CALLBACK(jabber_conv_send_typing), NULL);
-	
-	purple_signal_connect(purple_find_prpl(JABBER_PRPL_ID), "jabber-receiving-message", plugin, PURPLE_CALLBACK(jabber_signal_message_received), NULL);
+
+	jabber_prpl = purple_find_prpl(JABBER_PRPL_ID);
+	if (jabber_prpl) {
+		purple_signal_connect(jabber_prpl, "jabber-receiving-message", plugin, PURPLE_CALLBACK(jabber_signal_message_received), NULL);
+	}
 	
 	return TRUE;
 }
@@ -417,6 +610,12 @@ plugin_unload(PurplePlugin *plugin)
 {
 	purple_signals_disconnect_by_handle(plugin);
 	purple_signal_unregister(purple_conversations_get_handle(), "chat-conversation-typing");
+	purple_signal_unregister(purple_conversations_get_handle(), "chat-buddy-typing");
+
+	if (typing_timers) {
+		g_hash_table_destroy(typing_timers);
+		typing_timers = NULL;
+	}
 	
 	return TRUE;
 }
