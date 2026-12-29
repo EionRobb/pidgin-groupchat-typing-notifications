@@ -14,7 +14,13 @@ jobs:
   linux:
     name: Linux (x86_64)
     runs-on: ubuntu-24.04
+    outputs:
+      publish-release: ${{ steps.release-gate.outputs.enabled }}
     steps:
+      - name: Enable release publishing on GitHub
+        id: release-gate
+        if: ${{ !env.ACT }}
+        run: echo "enabled=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
       - uses: EionRobb/libpurple-build-actions/setup-linux@c512ec8f4e1cc70bb9cd39d8b2f52fa9fc676dca
       - name: Install Pidgin GTK2 development files
@@ -131,7 +137,7 @@ jobs:
     name: Publish release
     if: >-
       github.event_name == 'push' &&
-      !env.ACT &&
+      needs.linux.outputs.publish-release == 'true' &&
       (startsWith(github.ref, 'refs/tags/v') ||
        github.ref == 'refs/heads/master' ||
        github.ref == 'refs/heads/main')
